@@ -77,7 +77,7 @@ async function prepareSessionBeforeStart(memory) {
     log.info(`Session auth_info récupérée automatiquement depuis ${recovered.source}.`);
   }
 
-  if (config.sessionId) {
+  if (config.sessionId && !process.argv.includes('--pairing') && !process.argv.includes('--qr')) {
     const res = restoreSessionToAuthDir(config.sessionId, config.authDir, {
       memory,
       force: config.forceSessionRestore,
