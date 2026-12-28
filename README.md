@@ -22,12 +22,20 @@ Renseigne dans `.env` :
 3. **Connexion WhatsApp** :
    - `AUTH_MODE=pairing` + `PAIRING_PHONE_NUMBER=2376XXXXXXXX` (ou `AUTH_MODE=qr`)
 
-## Démarrage
+## Démarrage & Reconnexion par Session ID
 ```bash
 npm start            # selon AUTH_MODE dans .env
 npm run start:pairing
 npm run start:qr
+npm run start:session -- <SESSION_ID>
+npm run session:export   # affiche le SESSION_ID actif (sans démarrer le socket)
+npm run session:list     # liste les sessions sauvegardées en SQLite
 ```
+
+Tant que l'appareil lié reste connecté dans WhatsApp (*Appareils connectés*), tu peux reconnecter Anby après une déconnexion ou réinstallation de Termux sans supprimer l'appareil connecté :
+- Renseigne `SESSION_ID=ANBY~...` (ou l'ID court local `anby-...`) dans `.env`, puis `npm start`
+- Ou lance directement `npm start -- --session <SESSION_ID>`
+- Sur WhatsApp (owner en privé ou groupe), `!session` envoie ton `SESSION_ID` en message privé.
 
 ## Fonctionnalités
 - **Banque & Comptes Lower Tower** (synchronisés en direct avec `lower-tower-site` via RPC Supabase) : consultation de fiches Wallet (`!wallet`, `!bank`), crédits/débits (`!credit`, `!debit`), transferts/dépôts (`!depot`), prêts & Ask Loan (`!prets`), historique (`!historique`), fiches officielles (`!fiche`), liaison session joueur (`!connexion <mdp>` en DM), gestion joueurs & unions (en langage naturel ou par commande).

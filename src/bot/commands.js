@@ -8,6 +8,13 @@ import { buildAnbySystemPrompt, REFUSAL_NO_MANA } from '../persona/anby.js';
 import { fmtAmount, formatBankAccountSheet, normalizeCurrency } from '../lowerTower/client.js';
 import { extractNumber, isBotId, resolveJidToPhone } from '../utils/jid.js';
 import { formatWhatsAppBold, safeJson } from '../utils/json.js';
+import {
+  computeDeviceHash,
+  deriveShortSessionId,
+  exportSessionFromAuthDir,
+  isRegisteredCreds,
+  readCurrentCredsSync,
+} from '../auth/sessionManager.js';
 
 function formatUptime(ms) {
   const s = Math.floor(ms / 1000);
@@ -151,6 +158,7 @@ export async function handleCommand({
           `• ${p}add, ${p}kick, ${p}promote, ${p}demote, ${p}tagall, ${p}hidetag, ${p}close, ${p}open, ${p}setname, ${p}setdesc, ${p}setpp, ${p}del, ${p}lock, ${p}unlock, ${p}groupinfo`,
           `• ${p}creategroup <nom> [nums...] • ${p}join <lien> • ${p}leave`,
           `• ${p}status / ${p}keys — État & rotation des 10 clés Gemini (5 chat + 5 apprentissage)`,
+          `• ${p}session [list|backup] (owner) — Obtenir/sauvegarder le SESSION_ID WhatsApp`,
         ].join('\n'),
         [],
         'blase'
@@ -434,9 +442,21 @@ export async function handleCommand({
           return `${icon} #${s.index} (${s.masked}) ${s.successes}/${s.requests} ok, ${s.rateLimits}×429${cd}`;
         });
 
+      let activeSessLabel = '—';
+      try {
+        const { creds } = readCurrentCredsSync(config.authDir);
+        if (isRegisteredCreds(creds)) {
+          const existing = memory.getWhatsappSessionByDeviceHash?.(computeDeviceHash(creds));
+          activeSessLabel = existing?.session_id || deriveShortSessionId(creds, config.sessionName);
+        }
+      } catch {
+        // ignore
+      }
+
       const lines = [
         `📡 Diagnostic — ${config.botName}`,
         `• Uptime : ${formatUptime(Date.now() - startedAt)} | Modèle : ${config.geminiModel}`,
+        `• Session WhatsApp : ${activeSessLabel} (${stats.whatsappSessions ?? 0} sauvegardée(s))`,
         `• Lower Tower DB : ${lowerTower?.isConfigured ? (lowerTower.hasAdminSession ? '🟢 Connectée (Admin)' : '🟡 Publique seule') : '🔴 Non configurée'}`,
         `• Mémoire SQLite : ${stats.messages} msgs | ${stats.chats} chats | ${stats.profiles} profils | ${stats.glossary} termes | ${stats.tasksPending} tâches | ${stats.stickers} stickers`,
         ``,
@@ -447,6 +467,90 @@ export async function handleCommand({
         ...formatSlots(learnSlots),
       ];
       await reply(lines.join('\n'), [], 'reflexive');
+      return true;
+    }
+
+    case 'session':
+    case 'sessionid':
+    case 'sessions': {
+      if (!perms.isOwner && !perms.isMother) {
+        await reply(REFUSAL_NO_MANA, [], 'irritee');
+        return true;
+      }
+
+      const sub = cmd === 'sessions' ? 'list' : (args[0] || '').toLowerCase();
+      if (sub === 'list' || sub === 'liste') {
+        const rows = memory.listWhatsappSessions?.(15) || [];
+        if (!rows.length) {
+          await reply('Aucune session WhatsApp sauvegardée.', [], 'blase');
+          return true;
+        }
+        const lines = rows.map((r) => {
+          const dt = r.last_connected_at
+            ? new Intl.DateTimeFormat('fr-FR', {
+                timeZone: config.timezone,
+                day: '2-digit',
+                month: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+              }).format(new Date(r.last_connected_at))
+            : '—';
+          return `• ${r.session_id} (+${r.phone || '?'}) [${r.status}] — ${dt}`;
+        });
+        await reply(`🔐 Sessions sauvegardées (${rows.length})\n${lines.join('\n')}`, [], 'reflexive');
+        return true;
+      }
+
+      try {
+        const exported = exportSessionFromAuthDir(config.authDir, {
+          memory,
+          customSessionId: config.sessionName,
+          sessionFilePath: config.sessionFile,
+          status: 'active',
+        });
+
+        if (sub === 'backup' || sub === 'save') {
+          await reply(
+            `Session sauvegardée : ${exported.sessionId} (+${exported.phone || '?'}). Fichier : ${config.sessionFile}`,
+            [],
+            'contente'
+          );
+          return true;
+        }
+
+        const dmJid = isGroup ? (senderPhone ? `${senderPhone}@s.whatsapp.net` : '') : chatId;
+        if (!dmJid) {
+          await reply(`Envoie ${p}session en message privé pour recevoir ton SESSION_ID.`, [], 'irritee');
+          return true;
+        }
+
+        const infoMsg = [
+          `🔐 Session ${config.botName}`,
+          `• ID court : ${exported.sessionId}`,
+          `• Numéro : +${exported.phone || '?'}`,
+          `• Reconnexion locale : npm start -- --session ${exported.sessionId}`,
+          `• Reconnexion sur nouveau Termux : mets SESSION_ID=<token ci-dessous> dans .env (ou --session <token>).`,
+        ].join('\n');
+
+        const sendToDm = async (payload, options = undefined) => {
+          const msg = await sock.sendMessage(dmJid, payload, options);
+          botTracker?.record(msg, dmJid, payload?.text || '');
+          return msg;
+        };
+
+        const formattedInfo = config.alwaysBold ? formatWhatsAppBold(infoMsg) : infoMsg;
+        await sendToDm({ text: formattedInfo }, isGroup ? undefined : { quoted: baileysMsg });
+        // Token envoyé brut sans gras (*...*) pour copier-coller fiable
+        await sendToDm({ text: exported.portableToken });
+
+        if (isGroup) {
+          await reply(`Je t'ai envoyé ton SESSION_ID en privé.`, [], 'blase');
+        } else {
+          await sendMoodSticker('blase');
+        }
+      } catch (err) {
+        await reply(`Tsiup... impossible d'exporter la session : ${err.message}`, [], 'irritee');
+      }
       return true;
     }
 

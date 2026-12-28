@@ -82,15 +82,42 @@ function loadLowerTowerAdmins(motherNumber) {
   return list;
 }
 
+function readCliValue(argv, names) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    for (const name of names) {
+      if (arg === name) {
+        const next = argv[i + 1];
+        if (next && !next.startsWith('--')) return { present: true, value: next.trim() };
+        return { present: true, value: '' };
+      }
+      if (arg.startsWith(`${name}=`)) {
+        return { present: true, value: arg.slice(name.length + 1).trim() };
+      }
+    }
+  }
+  return { present: false, value: '' };
+}
+
 export function loadConfig(overrides = {}) {
   const resolveDir = (envVal, fallback) =>
     path.isAbsolute(envVal || '') ? envVal : path.resolve(ROOT_DIR, envVal || fallback);
 
-  const authModeFlag = process.argv.includes('--pairing')
+  const argv = process.argv.slice(2);
+  const sessionArg = readCliValue(argv, ['--session', '--session-id']);
+  const sessionNameArg = readCliValue(argv, ['--session-name']);
+
+  const authModeFlag = argv.includes('--pairing')
     ? 'pairing'
-    : process.argv.includes('--qr')
+    : argv.includes('--qr')
       ? 'qr'
-      : null;
+      : sessionArg.present
+        ? 'session'
+        : null;
+
+  const dataDir = resolveDir(process.env.DATA_DIR, './data');
+  const sessionId = sessionArg.value || (process.env.SESSION_ID || '').trim();
+  const sessionName = sessionNameArg.value || (process.env.SESSION_NAME || '').trim();
 
   const motherNumber = (process.env.MOTHER_NUMBER || '').replace(/\D/g, '');
   const secondOwner = (process.env.SECOND_OWNER_NUMBER || '').replace(/\D/g, '');
@@ -111,6 +138,15 @@ export function loadConfig(overrides = {}) {
     prefix: process.env.BOT_PREFIX || '!',
     authMode: authModeFlag || (process.env.AUTH_MODE || 'pairing').toLowerCase(),
     pairingPhoneNumber: (process.env.PAIRING_PHONE_NUMBER || '').replace(/\D/g, ''),
+    sessionId,
+    sessionName,
+    forceSessionRestore: argv.includes('--restore-session') || argv.includes('--force-session') || parseBool(process.env.FORCE_SESSION_RESTORE, false),
+    sendSessionToSelf: parseBool(process.env.SEND_SESSION_TO_SELF, true),
+    exportSessionOnly: argv.includes('--export-session'),
+    listSessionsOnly: argv.includes('--sessions'),
+    sessionFile: process.env.SESSION_FILE
+      ? resolveDir(process.env.SESSION_FILE, './data/session_id.txt')
+      : path.join(dataDir, 'session_id.txt'),
 
     motherNumber,
     owners,
@@ -148,7 +184,7 @@ export function loadConfig(overrides = {}) {
     maxDocTextBytes: parseIntSafe(process.env.MAX_DOC_TEXT_BYTES, 30_000, 1000),
     maxPdfBytes: parseIntSafe(process.env.MAX_PDF_BYTES, 8 * 1024 * 1024, 100_000),
 
-    dataDir: resolveDir(process.env.DATA_DIR, './data'),
+    dataDir,
     authDir: resolveDir(process.env.AUTH_DIR, './auth_info'),
     stickersDir: resolveDir(process.env.STICKERS_DIR, './stickers'),
     logLevel: (process.env.LOG_LEVEL || 'info').toLowerCase(),

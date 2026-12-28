@@ -134,6 +134,21 @@ export class MemoryStore {
         chat_id TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS whatsapp_sessions (
+        session_id TEXT PRIMARY KEY,
+        phone TEXT NOT NULL DEFAULT '',
+        jid TEXT NOT NULL DEFAULT '',
+        device_hash TEXT NOT NULL DEFAULT '',
+        portable_token TEXT NOT NULL DEFAULT '',
+        creds_json TEXT NOT NULL DEFAULT '',
+        keys_json TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_connected_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_wa_sessions_device ON whatsapp_sessions(device_hash, updated_at DESC);
     `);
 
     this._ensureColumn('group_context', 'social_norms', "TEXT NOT NULL DEFAULT ''");
@@ -679,6 +694,132 @@ export class MemoryStore {
     return Boolean(row);
   }
 
+  // ---------- Sessions WhatsApp (reconnexion via Session ID) ----------
+
+  saveWhatsappSession({
+    sessionId,
+    phone = '',
+    jid = '',
+    deviceHash = '',
+    portableToken = '',
+    credsJson = '',
+    keysJson = '',
+    status = 'active',
+    lastConnectedAt = Date.now(),
+  }) {
+    const cleanId = String(sessionId || '').trim();
+    if (!cleanId || !credsJson) return null;
+    const now = Date.now();
+    this.db
+      .prepare(`
+        INSERT INTO whatsapp_sessions (
+          session_id, phone, jid, device_hash, portable_token, creds_json, keys_json,
+          status, created_at, updated_at, last_connected_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+          phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE whatsapp_sessions.phone END,
+          jid = CASE WHEN excluded.jid != '' THEN excluded.jid ELSE whatsapp_sessions.jid END,
+          device_hash = CASE WHEN excluded.device_hash != '' THEN excluded.device_hash ELSE whatsapp_sessions.device_hash END,
+          portable_token = CASE WHEN excluded.portable_token != '' THEN excluded.portable_token ELSE whatsapp_sessions.portable_token END,
+          creds_json = excluded.creds_json,
+          keys_json = CASE WHEN excluded.keys_json != '' THEN excluded.keys_json ELSE whatsapp_sessions.keys_json END,
+          status = excluded.status,
+          updated_at = excluded.updated_at,
+          last_connected_at = excluded.last_connected_at
+      `)
+      .run(
+        cleanId,
+        String(phone || '').replace(/\D/g, ''),
+        String(jid || ''),
+        String(deviceHash || ''),
+        String(portableToken || ''),
+        String(credsJson),
+        String(keysJson || '{}'),
+        String(status || 'active'),
+        now,
+        now,
+        Number(lastConnectedAt) || now
+      );
+    return this.getWhatsappSession(cleanId);
+  }
+
+  getWhatsappSession(sessionId) {
+    const cleanId = String(sessionId || '').trim();
+    if (!cleanId) return null;
+    return (
+      this.db
+        .prepare(`
+          SELECT session_id, phone, jid, device_hash, portable_token, creds_json, keys_json,
+                 status, created_at, updated_at, last_connected_at
+          FROM whatsapp_sessions
+          WHERE LOWER(session_id) = LOWER(?)
+        `)
+        .get(cleanId) || null
+    );
+  }
+
+  getWhatsappSessionByDeviceHash(deviceHash) {
+    const hash = String(deviceHash || '').trim();
+    if (!hash) return null;
+    return (
+      this.db
+        .prepare(`
+          SELECT session_id, phone, jid, device_hash, portable_token, creds_json, keys_json,
+                 status, created_at, updated_at, last_connected_at
+          FROM whatsapp_sessions
+          WHERE device_hash = ?
+          ORDER BY updated_at DESC
+          LIMIT 1
+        `)
+        .get(hash) || null
+    );
+  }
+
+  getLatestWhatsappSession() {
+    return (
+      this.db
+        .prepare(`
+          SELECT session_id, phone, jid, device_hash, portable_token, creds_json, keys_json,
+                 status, created_at, updated_at, last_connected_at
+          FROM whatsapp_sessions
+          WHERE creds_json != ''
+          ORDER BY last_connected_at DESC, updated_at DESC
+          LIMIT 1
+        `)
+        .get() || null
+    );
+  }
+
+  listWhatsappSessions(limit = 20) {
+    return this.db
+      .prepare(`
+        SELECT session_id, phone, jid, device_hash, status, created_at, updated_at, last_connected_at
+        FROM whatsapp_sessions
+        ORDER BY last_connected_at DESC, updated_at DESC
+        LIMIT ?
+      `)
+      .all(Math.min(Math.max(Number(limit) || 20, 1), 100));
+  }
+
+  updateWhatsappSessionStatus(sessionId, status) {
+    const cleanId = String(sessionId || '').trim();
+    if (!cleanId) return false;
+    const res = this.db
+      .prepare(`UPDATE whatsapp_sessions SET status = ?, updated_at = ? WHERE LOWER(session_id) = LOWER(?)`)
+      .run(String(status || 'disconnected'), Date.now(), cleanId);
+    return Number(res.changes) > 0;
+  }
+
+  deleteWhatsappSession(sessionId) {
+    const cleanId = String(sessionId || '').trim();
+    if (!cleanId) return false;
+    const res = this.db
+      .prepare(`DELETE FROM whatsapp_sessions WHERE LOWER(session_id) = LOWER(?)`)
+      .run(cleanId);
+    return Number(res.changes) > 0;
+  }
+
   // ---------- Statistiques globales ----------
 
   getStats() {
@@ -689,6 +830,7 @@ export class MemoryStore {
     const tasksPending = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM tasks WHERE status = 'pending'`).get()?.c ?? 0);
     const stickers = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM stickers_meta`).get()?.c ?? 0);
     const linkedSessions = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM lower_tower_sessions`).get()?.c ?? 0);
-    return { messages, chats, profiles, glossary, tasksPending, stickers, linkedSessions };
+    const whatsappSessions = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM whatsapp_sessions`).get()?.c ?? 0);
+    return { messages, chats, profiles, glossary, tasksPending, stickers, linkedSessions, whatsappSessions };
   }
 }

@@ -11,6 +11,9 @@
     "start": "node src/index.js",
     "start:pairing": "node src/index.js --pairing",
     "start:qr": "node src/index.js --qr",
+    "start:session": "node src/index.js --session",
+    "session:export": "node src/index.js --export-session",
+    "session:list": "node src/index.js --sessions",
     "dev": "node --watch src/index.js",
     "test": "node --test tests/*.test.js",
     "check": "node --check src/index.js"

@@ -5,14 +5,22 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
-  useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 
 import { config } from './config.js';
 import { createLogger } from './utils/logger.js';
+import { formatWhatsAppBold } from './utils/json.js';
 import { MemoryStore } from './db/memory.js';
+import {
+  exportSessionFromAuthDir,
+  isRegisteredCreds,
+  readCurrentCredsSync,
+  restoreSessionToAuthDir,
+  tryAutoRecoverCorruptedAuth,
+  useResilientAuthState,
+} from './auth/sessionManager.js';
 import { GeminiKeyRotator } from './gemini/keyRotator.js';
 import { GeminiClient } from './gemini/client.js';
 import { AdaptiveLearner } from './ai/learner.js';
@@ -49,15 +57,117 @@ function validateStartupConfig() {
   }
 }
 
-async function bootstrap() {
-  validateStartupConfig();
+function printSessionBanner({ sessionId, portableToken, phone, sessionFile }) {
+  console.log('\n==========================================');
+  console.log('🔐 SESSION ANBY PRÊTE (reconnexion sans ré-appairer)');
+  console.log(`• ID court   : ${sessionId}`);
+  if (phone) console.log(`• Numéro     : +${phone}`);
+  if (sessionFile) console.log(`• Fichier    : ${sessionFile}`);
+  console.log(`• SESSION_ID : ${portableToken}`);
+  console.log('Pour reconnecter après déconnexion Termux (tant que l’appareil reste connecté sur WhatsApp) :');
+  console.log(`  npm start -- --session ${sessionId}`);
+  console.log('Ou sur un nouveau Termux / dossier, mets dans .env :');
+  console.log('  SESSION_ID=<le token ANBY~... ci-dessus>');
+  console.log('==========================================\n');
+}
 
+async function prepareSessionBeforeStart(memory) {
+  const recovered = tryAutoRecoverCorruptedAuth(config.authDir, { memory });
+  if (recovered.recovered) {
+    log.info(`Session auth_info récupérée automatiquement depuis ${recovered.source}.`);
+  }
+
+  if (config.sessionId) {
+    const res = restoreSessionToAuthDir(config.sessionId, config.authDir, {
+      memory,
+      force: config.forceSessionRestore,
+    });
+    if (res.restored) {
+      log.info(`Session "${res.sessionId}" (+${res.phone || '?'}) restaurée dans auth_info depuis ${res.source}.`);
+    } else {
+      log.info(`Session "${res.sessionId}" déjà active dans auth_info.`);
+    }
+    return;
+  }
+
+  if (config.authMode === 'session') {
+    const { creds } = readCurrentCredsSync(config.authDir);
+    if (isRegisteredCreds(creds)) return;
+
+    const saved = memory.listWhatsappSessions(10);
+    if (process.stdin.isTTY) {
+      if (saved.length > 0) {
+        console.log('\nSessions enregistrées localement :');
+        for (const s of saved) {
+          console.log(`  - ${s.session_id} (+${s.phone || '?'}) [${s.status}]`);
+        }
+      }
+      const input = await askQuestion('Colle ton SESSION_ID (ANBY~..., ID court ou "latest") : ');
+      if (!input) {
+        throw new Error('Aucun SESSION_ID fourni.');
+      }
+      const res = restoreSessionToAuthDir(input, config.authDir, { memory, force: true });
+      log.info(`Session "${res.sessionId}" restaurée depuis ${res.source}.`);
+    } else {
+      const res = restoreSessionToAuthDir('latest', config.authDir, { memory, force: true });
+      log.info(`Session "${res.sessionId}" restaurée automatiquement (latest).`);
+    }
+  }
+}
+
+async function bootstrap() {
   fs.mkdirSync(config.dataDir, { recursive: true });
   fs.mkdirSync(config.authDir, { recursive: true });
   fs.mkdirSync(config.stickersDir, { recursive: true });
 
   const dbPath = path.join(config.dataDir, 'anby.db');
   const memory = new MemoryStore(dbPath);
+
+  if (config.listSessionsOnly) {
+    const rows = memory.listWhatsappSessions(50);
+    if (!rows.length) {
+      console.log('Aucune session WhatsApp sauvegardée.');
+    } else {
+      console.log('Sessions WhatsApp sauvegardées :');
+      for (const r of rows) {
+        const dt = r.last_connected_at ? new Date(r.last_connected_at).toISOString() : '—';
+        console.log(`• ${r.session_id} | +${r.phone || '?'} | ${r.status} | maj: ${dt}`);
+      }
+    }
+    memory.close();
+    process.exit(0);
+  }
+
+  if (config.exportSessionOnly) {
+    tryAutoRecoverCorruptedAuth(config.authDir, { memory });
+    const { creds } = readCurrentCredsSync(config.authDir);
+    if (isRegisteredCreds(creds)) {
+      const exported = exportSessionFromAuthDir(config.authDir, {
+        memory,
+        customSessionId: config.sessionName,
+        sessionFilePath: config.sessionFile,
+      });
+      printSessionBanner({ ...exported, sessionFile: config.sessionFile });
+    } else {
+      const latest = memory.getLatestWhatsappSession();
+      if (!latest?.portable_token) {
+        log.error('Aucune session enregistrée trouvée (ni dans auth_info/, ni dans anby.db).');
+        memory.close();
+        process.exit(1);
+      }
+      printSessionBanner({
+        sessionId: latest.session_id,
+        portableToken: latest.portable_token,
+        phone: latest.phone,
+        sessionFile: config.sessionFile,
+      });
+    }
+    memory.close();
+    process.exit(0);
+  }
+
+  validateStartupConfig();
+  await prepareSessionBeforeStart(memory);
 
   const chatRotator = new GeminiKeyRotator(config.geminiChatKeys, {
     poolName: 'chat',
@@ -121,7 +231,11 @@ async function bootstrap() {
   let currentSock = null;
   let reconnectAttempt = 0;
   let pairingTimer = null;
+  let credsSyncTimer = null;
   let pairingRequested = false;
+  let sessionAnnounced = false;
+  let activeSessionId = '';
+  let badSessionRecoveryTried = false;
 
   const reminderScheduler = new TaskReminderScheduler({
     memory,
@@ -138,8 +252,12 @@ async function bootstrap() {
       clearTimeout(pairingTimer);
       pairingTimer = null;
     }
+    if (credsSyncTimer) {
+      clearTimeout(credsSyncTimer);
+      credsSyncTimer = null;
+    }
 
-    const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
+    const { state, saveCreds } = await useResilientAuthState(config.authDir);
     let version;
     try {
       const latest = await fetchLatestBaileysVersion();
@@ -160,12 +278,31 @@ async function bootstrap() {
     });
     currentSock = sock;
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', async () => {
+      await saveCreds();
+      if (sock.authState?.creds?.registered) {
+        if (credsSyncTimer) clearTimeout(credsSyncTimer);
+        credsSyncTimer = setTimeout(() => {
+          credsSyncTimer = null;
+          try {
+            const exported = exportSessionFromAuthDir(config.authDir, {
+              memory,
+              customSessionId: config.sessionName,
+              sessionFilePath: config.sessionFile,
+              status: 'active',
+            });
+            activeSessionId = exported.sessionId;
+          } catch {
+            // ignore transient snapshot errors
+          }
+        }, 1500);
+      }
+    });
 
     // Authentification par code d'appairage (idéal sur Termux)
     if (config.authMode === 'pairing' && !sock.authState.creds.registered && !pairingRequested) {
       let phone = config.pairingPhoneNumber;
-      if (!phone) {
+      if (!phone && process.stdin.isTTY) {
         phone = (await askQuestion('Numéro WhatsApp du bot (avec indicatif pays, sans + ni espaces, ex: 2376XXXXXXXX) : ')).replace(
           /\D/g,
           ''
@@ -189,39 +326,117 @@ async function bootstrap() {
           }
         }, 3000);
       } else {
-        log.error('Numéro invalide pour le pairing code. Relance avec --qr ou corrige PAIRING_PHONE_NUMBER.');
+        log.error('Numéro invalide pour le pairing code. Relance avec --qr, --session <ID> ou corrige PAIRING_PHONE_NUMBER.');
       }
     }
 
-    sock.ev.on('connection.update', (update) => {
+    sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
 
-      if (qr && config.authMode !== 'pairing') {
+      if (qr && config.authMode !== 'pairing' && !sock.authState.creds.registered) {
         console.log('\nScannez ce QR code avec WhatsApp > Appareils connectés :\n');
         qrcode.generate(qr, { small: true });
       }
 
       if (connection === 'open') {
         reconnectAttempt = 0;
+        badSessionRecoveryTried = false;
         reminderScheduler.start();
-        log.info(`✅ ${config.botName} est en ligne ! (Mémoire SQLite + Lower Tower DB actifs.)`);
+
+        let exported = null;
+        try {
+          exported = exportSessionFromAuthDir(config.authDir, {
+            memory,
+            customSessionId: config.sessionName,
+            sessionFilePath: config.sessionFile,
+            status: 'active',
+          });
+          activeSessionId = exported.sessionId;
+        } catch (err) {
+          log.warn(`Export SESSION_ID ignoré : ${err.message}`);
+        }
+
+        log.info(
+          `✅ ${config.botName} est en ligne !${exported ? ` (Session ID: ${exported.sessionId})` : ''} (Mémoire SQLite + Lower Tower DB actifs.)`
+        );
+
+        if (exported && !sessionAnnounced && (exported.isNew || pairingRequested)) {
+          sessionAnnounced = true;
+          printSessionBanner({ ...exported, sessionFile: config.sessionFile });
+
+          if (config.sendSessionToSelf) {
+            const targetJid = config.motherNumber
+              ? `${config.motherNumber}@s.whatsapp.net`
+              : sock.user?.id || '';
+            if (targetJid) {
+              try {
+                const infoText = [
+                  `🔐 Session ${config.botName} enregistrée`,
+                  `• ID court : ${exported.sessionId}`,
+                  `• Numéro : +${exported.phone || '?'}`,
+                  `• Reconnexion Termux : npm start -- --session ${exported.sessionId}`,
+                  `• Ou mets SESSION_ID=... dans .env (ci-dessous). Tant que cet appareil reste connecté dans WhatsApp, tu peux le reconnecter sans ré-appairer.`,
+                ].join('\n');
+                const finalInfo = config.alwaysBold ? formatWhatsAppBold(infoText) : infoText;
+                const sentInfo = await sock.sendMessage(targetJid, { text: finalInfo });
+                botTracker.record(sentInfo, targetJid, finalInfo);
+
+                const sentToken = await sock.sendMessage(targetJid, { text: exported.portableToken });
+                botTracker.record(sentToken, targetJid, exported.portableToken);
+              } catch (err) {
+                log.warn(`Envoi auto du SESSION_ID en DM ignoré : ${err.message}`);
+              }
+            }
+          }
+        }
       } else if (connection === 'close') {
         if (pairingTimer) {
           clearTimeout(pairingTimer);
           pairingTimer = null;
         }
+        if (credsSyncTimer) {
+          clearTimeout(credsSyncTimer);
+          credsSyncTimer = null;
+        }
         currentSock = null;
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+        const restartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+        const badSession = statusCode === DisconnectReason.badSession || statusCode === 500;
+        const connReplaced = statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
+
         log.warn(`Connexion fermée (code=${statusCode ?? 'inconnu'}). Reconnexion: ${!loggedOut}`);
 
         if (!loggedOut) {
+          if (activeSessionId) {
+            memory.updateWhatsappSessionStatus(activeSessionId, 'disconnected');
+          }
+          if (badSession && !badSessionRecoveryTried) {
+            badSessionRecoveryTried = true;
+            const fallbackId = config.sessionId || activeSessionId || 'latest';
+            try {
+              const rec = restoreSessionToAuthDir(fallbackId, config.authDir, { memory, force: true });
+              log.warn(`Session corrompue (500) -> restauration depuis ${rec.source} (${rec.sessionId})...`);
+            } catch (err) {
+              log.warn(`Restauration post-500 impossible : ${err.message}`);
+            }
+          }
+
           reconnectAttempt += 1;
-          const delayMs = Math.min(3000 * Math.pow(1.5, reconnectAttempt - 1), 30_000);
+          const delayMs = restartRequired
+            ? 500
+            : connReplaced
+              ? 10_000
+              : Math.min(3000 * Math.pow(1.5, reconnectAttempt - 1), 30_000);
           setTimeout(startSocket, delayMs);
         } else {
+          if (activeSessionId) {
+            memory.updateWhatsappSessionStatus(activeSessionId, 'logged_out');
+          }
           reminderScheduler.stop();
-          log.error('Session déconnectée. Supprime le dossier auth_info/ puis reconnecte le bot.');
+          log.error(
+            `Session déconnectée (401). Si l'appareil est encore connecté dans WhatsApp, reconnecte avec : npm start -- --session ${config.sessionId || activeSessionId || '<SESSION_ID>'}. Si l'appareil a été supprimé sur WhatsApp, relance avec --pairing ou --qr.`
+          );
         }
       }
     });
