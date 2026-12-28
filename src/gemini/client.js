@@ -10,7 +10,7 @@ const log = createLogger('gemini-client');
 export class GeminiClient {
   constructor(
     rotatorOrPools,
-    { model = 'gemini-2.5-flash', learnerModel = 'gemini-2.5-flash' } = {}
+    { model = 'gemini-3.5-flash', learnerModel = 'gemini-3.5-flash' } = {}
   ) {
     if (rotatorOrPools?.chatRotator || rotatorOrPools?.learnerRotator) {
       this.chatRotator = rotatorOrPools.chatRotator;
