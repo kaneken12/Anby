@@ -1,4 +1,8 @@
 node_modules/
 .env
-serviceAccount.json
+data/
+auth_info/
 *.log
+*.db
+*.db-wal
+*.db-shm

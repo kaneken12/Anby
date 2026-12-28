@@ -1,26 +1,28 @@
 {
   "name": "anby-bot",
-  "version": "1.0.0",
-  "description": "Anby — bot WhatsApp (Baileys) propulsé par Gemini, avec Firestore et gestion des fiches Lower Tower",
+  "version": "2.0.0",
+  "description": "Anby — bot WhatsApp (Baileys) avec la personnalité d'Anby, connecté à la base Supabase de Lower Tower, mémoire SQLite locale persistante, apprentissage adaptatif (rotation 5+5 clés Gemini), stickers avec EXIF Anby Lycoris • C-2, bureautique, tâches/rappels, maths et gestion de groupe.",
   "type": "module",
   "main": "src/index.js",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "start": "node src/index.js",
-    "dev": "node --watch src/index.js"
+    "start:pairing": "node src/index.js --pairing",
+    "start:qr": "node src/index.js --qr",
+    "dev": "node --watch src/index.js",
+    "test": "node --test tests/*.test.js",
+    "check": "node --check src/index.js"
   },
   "dependencies": {
     "@google/genai": "^1.0.0",
-    "@whiskeysockets/baileys": "latest",
-    "cors": "^2.8.5",
-    "dotenv": "^16.4.5",
-    "express": "^4.21.0",
-    "express-rate-limit": "^7.4.0",
-    "firebase-admin": "^13.0.0",
-    "helmet": "^8.0.0",
-    "jsonwebtoken": "^9.0.2",
-    "pino": "^9.0.0",
-    "qrcode": "^1.5.4",
+    "@supabase/supabase-js": "^2.45.0",
+    "@whiskeysockets/baileys": "^6.7.18",
+    "dotenv": "^16.4.7",
+    "mathjs": "^14.2.1",
+    "node-webpmux": "^3.2.1",
+    "pino": "^9.6.0",
     "qrcode-terminal": "^0.12.0"
   }
 }
