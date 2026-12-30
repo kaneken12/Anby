@@ -25,7 +25,7 @@ export function evaluateGroupPermissions(groupMeta, senderJid, botUser, ownerNum
   for (const p of participants) {
     const pid = normalizeJid(p.id || '');
     const plid = normalizeJid(p.lid || '');
-    const pPhone = normalizeJid(p.phoneNumber || '');
+    const pPhone = normalizeJid(p.phoneNumber || p.jid || '');
 
     if (
       !senderParticipant &&
